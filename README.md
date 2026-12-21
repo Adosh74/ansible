@@ -19,7 +19,7 @@ What it does:
 
 It doesn't make swap or deploy any app.
 
-**It can't lock you out:**
+**Checks before root login goes off:**
 - Before root login goes off, it opens a new SSH login as the admin user and runs `sudo` with the password you
   typed. If either fails, it stops, and root can still log in.
 - It then checks the settings sshd will really use. If another rule would win, it takes its settings back out and
@@ -64,5 +64,6 @@ hashed again each run, the user task always shows as changed. Run only one part 
   - afterwards root is refused, with its key and with its password;
   - the new user logs in with its password, uses sudo, and runs Docker containers;
   - a rerun as the new user, and the key-only switch;
-  - the stops: a short password, `www-data`, `--tags ssh` before the user exists, and a rule elsewhere overriding
-    the SSH settings.
+  - a password containing `{{ }}` is taken literally;
+  - the stops: a short password, `www-data` and `nobody`, `--tags ssh` before the user exists, and a rule elsewhere
+    overriding the SSH settings (a rerun keeps the earlier settings, or puts them back).

@@ -20,6 +20,8 @@
       prompt: Password for that user (at least 12 characters)
       private: true
       confirm: true
+      # Taken literally: a password containing {{ }} is not treated as a template.
+      unsafe: true
 
   vars:
     ssh_password_login: true
@@ -47,9 +49,12 @@
       tags: [always]
 
     # getent_passwd[name] is [password, uid, gid, comment, home, shell], or None for a new name.
-    - name: Refuse to take over a system account such as www-data
+    # Normal users have uids 1000-60000 on Debian and Ubuntu (UID_MIN and UID_MAX in /etc/login.defs).
+    - name: Refuse to take over a system account such as www-data or nobody
       ansible.builtin.assert:
-        that: ansible_facts.getent_passwd[admin_user] is none or ansible_facts.getent_passwd[admin_user][1] | int >= 1000
+        that: >-
+          ansible_facts.getent_passwd[admin_user] is none
+          or (ansible_facts.getent_passwd[admin_user][1] | int) in range(1000, 60001)
         fail_msg: "{{ admin_user }} is a system account. Pick another name."
         quiet: true
       tags: [always]
@@ -145,8 +150,25 @@
       failed_when: admin_login.stdout != 'root'
       tags: [ssh]
 
+    # The addresses sshd sees on this connection ("client-ip client-port server-ip server-port"): rules can match them.
+    - name: Read this connection's addresses
+      ansible.builtin.command: printenv SSH_CONNECTION
+      become: false
+      register: ssh_connection
+      changed_when: false
+      tags: [ssh]
+
+    - name: Read the current SSH settings file, if there is one
+      ansible.builtin.slurp:
+        path: /etc/ssh/sshd_config.d/00-server-setup.conf
+      register: old_ssh_settings
+      failed_when: false
+      tags: [ssh]
+
     - name: Turn off root login over SSH
       tags: [ssh]
+      vars:
+        client: "{{ ssh_connection.stdout.split() }}"
       block:
         # sshd keeps the first value it reads, and the sshd_config.d files come first in name order, so 00- wins
         # over 50-cloud-init.conf and the main file.
@@ -158,10 +180,12 @@
               PasswordAuthentication {{ 'yes' if ssh_password_login | bool else 'no' }}
               KbdInteractiveAuthentication no
             mode: "0644"
+          register: new_ssh_settings
           notify: Reload SSH
 
-        - name: Read the settings sshd will use for root and for the admin user
-          ansible.builtin.command: "/usr/sbin/sshd -T -C user={{ item }},host=check,addr=203.0.113.1"
+        - name: Read the settings sshd will use for root and for the admin user, from this address
+          ansible.builtin.command: >-
+            /usr/sbin/sshd -T -C user={{ item }},host={{ client[0] }},addr={{ client[0] }},laddr={{ client[2] }},lport={{ client[3] }}
           loop: [root, "{{ admin_user }}"]
           register: sshd_settings
           changed_when: false
@@ -173,15 +197,24 @@
               - "('passwordauthentication ' ~ ('yes' if ssh_password_login | bool else 'no')) in sshd_settings.results[1].stdout_lines"
             quiet: true
 
+      # Undo only what this run changed: put back the file an earlier run wrote, or remove a new one.
       rescue:
-        - name: Take the SSH settings back out
+        - name: Put the earlier SSH settings back
+          ansible.builtin.copy:
+            dest: /etc/ssh/sshd_config.d/00-server-setup.conf
+            content: "{{ old_ssh_settings.content | b64decode }}"
+            mode: "0644"
+          when: new_ssh_settings is changed and old_ssh_settings.content is defined
+
+        - name: Take the new SSH settings back out
           ansible.builtin.file:
             path: /etc/ssh/sshd_config.d/00-server-setup.conf
             state: absent
+          when: new_ssh_settings is changed and old_ssh_settings.content is not defined
 
         - name: Stop
           ansible.builtin.fail:
-            msg: "sshd would not use these settings (an invalid config, or a rule elsewhere wins). The settings file was taken back out: fix that and run again."
+            msg: "sshd would not use these settings (an invalid config, or a rule elsewhere wins). This run's change was undone: fix that and run again."
 
     - name: Allow SSH, HTTP and HTTPS through the firewall
       community.general.ufw:
