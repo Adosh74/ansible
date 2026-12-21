@@ -1,0 +1,200 @@
+# Sets up a fresh Ubuntu or Debian server for Docker apps:
+#   - updates, Docker Engine + the Compose plugin;
+#   - one admin user, asked for at the start, in the sudo and docker groups;
+#   - SSH with root login off (password login stays on unless ssh_password_login=false);
+#   - a firewall (only ports 22, 80 and 443) and fail2ban against password guessing.
+#
+# First run, as root:   ansible-playbook -i "SERVER_IP," -u root server.yml
+# Later runs, as the admin user (root login is off by then):
+#                       ansible-playbook -i "SERVER_IP," -u NAME --ask-become-pass server.yml
+- name: Set up a server for Docker apps
+  hosts: all
+  become: true
+
+  vars_prompt:
+    - name: admin_user
+      prompt: New admin user name
+      private: false
+    - name: admin_password
+      prompt: Password for that user
+      private: true
+      confirm: true
+      # Hashed on this machine; the plain password never reaches the server and is not saved.
+      encrypt: sha512_crypt
+
+  vars:
+    ssh_password_login: true
+    firewall_tcp_ports: [22, 80, 443]
+    docker_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] }}"
+    docker_os: "{{ ansible_facts.distribution | lower }}"
+
+  pre_tasks:
+    - name: Check the server and the answers
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'Debian'
+          - admin_user is match('^[a-z_][a-z0-9_-]{0,31}$')
+          - admin_user != 'root'
+        fail_msg: "Needs Ubuntu or Debian, and a lower-case user name other than root."
+
+  tasks:
+    - name: Update the system
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: dist
+      tags: [base]
+
+    - name: Install the basic tools
+      ansible.builtin.apt:
+        name: [ca-certificates, curl, git, ufw, fail2ban, python3-systemd]
+      tags: [base]
+
+    # Docker's own apt repository (docs.docker.com/engine/install), not the older docker.io package.
+    - name: Add Docker's signing key
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/{{ docker_os }}/gpg"
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+      tags: [docker]
+
+    - name: Add Docker's apt repository
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [arch={{ docker_arch }} signed-by=/etc/apt/keyrings/docker.asc]
+          https://download.docker.com/linux/{{ docker_os }} {{ ansible_facts.distribution_release }} stable
+        filename: docker
+      tags: [docker]
+
+    - name: Install Docker and Docker Compose
+      ansible.builtin.apt:
+        name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+      tags: [docker]
+
+    - name: Start Docker now and on every boot
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+      tags: [docker]
+
+    - name: Create the admin user in the sudo and docker groups
+      ansible.builtin.user:
+        name: "{{ admin_user }}"
+        password: "{{ admin_password }}"
+        groups: [sudo, docker]
+        append: true
+        shell: /bin/bash
+      tags: [user]
+
+    # A key that logs in as root also logs in as the admin user, so later runs of this playbook can connect.
+    - name: Look for root's SSH keys
+      ansible.builtin.stat:
+        path: /root/.ssh/authorized_keys
+      register: root_keys
+      tags: [user]
+
+    - name: Give the admin user root's SSH keys (only if it has none yet)
+      when: root_keys.stat.exists
+      tags: [user]
+      block:
+        - name: Create the admin user's .ssh folder
+          ansible.builtin.file:
+            path: "/home/{{ admin_user }}/.ssh"
+            state: directory
+            owner: "{{ admin_user }}"
+            group: "{{ admin_user }}"
+            mode: "0700"
+
+        - name: Copy root's authorized_keys
+          ansible.builtin.copy:
+            src: /root/.ssh/authorized_keys
+            dest: "/home/{{ admin_user }}/.ssh/authorized_keys"
+            remote_src: true
+            force: false
+            owner: "{{ admin_user }}"
+            group: "{{ admin_user }}"
+            mode: "0600"
+
+    - name: Check the admin user can still log in once root can't
+      ansible.builtin.stat:
+        path: "/home/{{ admin_user }}/.ssh/authorized_keys"
+      register: admin_keys
+      tags: [ssh]
+
+    - name: Refuse to lock out the admin user
+      ansible.builtin.assert:
+        that: ssh_password_login or (admin_keys.stat.exists and admin_keys.stat.size > 0)
+        fail_msg: "ssh_password_login=false needs an SSH key in /home/{{ admin_user }}/.ssh/authorized_keys first."
+      tags: [ssh]
+
+    # sshd keeps the first value it reads, and the sshd_config.d files are read first in name order, so 00- wins
+    # over 50-cloud-init.conf and the main file.
+    - name: Turn off root login over SSH
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/00-server-setup.conf
+        content: |
+          PermitRootLogin no
+          PasswordAuthentication {{ 'yes' if ssh_password_login else 'no' }}
+          KbdInteractiveAuthentication no
+        mode: "0644"
+        validate: /usr/sbin/sshd -t -f %s
+      notify: Reload SSH
+      tags: [ssh]
+
+    - name: Allow SSH, HTTP and HTTPS through the firewall
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: "{{ firewall_tcp_ports }}"
+      tags: [firewall]
+
+    - name: Block every other incoming port
+      community.general.ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+      tags: [firewall]
+
+    - name: Ban an address for an hour after 5 failed SSH logins
+      ansible.builtin.copy:
+        dest: /etc/fail2ban/jail.d/sshd.local
+        content: |
+          [sshd]
+          enabled = true
+          backend = systemd
+          maxretry = 5
+          bantime = 1h
+        mode: "0644"
+      notify: Restart fail2ban
+      tags: [fail2ban]
+
+    - name: Start fail2ban now and on every boot
+      ansible.builtin.service:
+        name: fail2ban
+        state: started
+        enabled: true
+      tags: [fail2ban]
+
+  handlers:
+    - name: Reload SSH
+      ansible.builtin.service:
+        name: ssh
+        state: reloaded
+
+    - name: Restart fail2ban
+      ansible.builtin.service:
+        name: fail2ban
+        state: restarted
+
+  post_tasks:
+    - name: Check whether the updates need a reboot
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    - name: Next steps
+      ansible.builtin.debug:
+        msg:
+          - "Log in as: ssh {{ admin_user }}@{{ inventory_hostname }}  (root login is off)"
+          - "{{ 'Reboot once to finish the updates: sudo reboot' if reboot_required.stat.exists else 'No reboot needed.' }}"
