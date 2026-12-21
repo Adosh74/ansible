@@ -13,7 +13,7 @@ What it does:
 - updates the system and installs git, curl, and Docker Engine with the Compose plugin (from Docker's own apt
   repository);
 - creates one admin user, asking for the name and a password of at least 12 characters when it starts, in the
-  `sudo` and `docker` groups. It refuses system accounts such as `www-data`;
+  `sudo` and `docker` groups. It refuses system accounts such as `www-data` and `nobody`;
 - turns off root login over SSH. Password login stays on; `-e ssh_password_login=false` makes logins key-only;
 - turns on the firewall with only ports 22, 80 and 443 open, and fail2ban: a 1-hour ban after 5 failed SSH logins.
 
@@ -22,8 +22,8 @@ It doesn't make swap or deploy any app.
 **Checks before root login goes off:**
 - Before root login goes off, it opens a new SSH login as the admin user and runs `sudo` with the password you
   typed. If either fails, it stops, and root can still log in.
-- It then checks the settings sshd will really use. If another rule would win, it takes its settings back out and
-  stops.
+- It then checks the settings sshd will really use, for your address. If another rule would win, it undoes this
+  run's change and stops.
 - If you ever do get locked out, your provider's web console still takes the root password.
 
 ### First run
