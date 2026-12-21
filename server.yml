@@ -4,7 +4,8 @@
 #   - SSH with root login off (password login stays on unless ssh_password_login=false);
 #   - a firewall (only ports 22, 80 and 443) and fail2ban against password guessing.
 #
-# First run, as root:   ansible-playbook -i "SERVER_IP," -u root server.yml
+# First run, as root with an SSH key (ssh-copy-id, see README):
+#                       ansible-playbook -i "SERVER_IP," -u root server.yml
 # Later runs, as the admin user (root login is off by then):
 #                       ansible-playbook -i "SERVER_IP," -u NAME --ask-become-pass server.yml
 - name: Set up a server for Docker apps
@@ -13,14 +14,12 @@
 
   vars_prompt:
     - name: admin_user
-      prompt: New admin user name
+      prompt: Admin user name
       private: false
     - name: admin_password
-      prompt: Password for that user
+      prompt: Password for that user (at least 12 characters)
       private: true
       confirm: true
-      # Hashed on this machine; the plain password never reaches the server and is not saved.
-      encrypt: sha512_crypt
 
   vars:
     ssh_password_login: true
@@ -35,7 +34,25 @@
           - ansible_facts.os_family == 'Debian'
           - admin_user is match('^[a-z_][a-z0-9_-]{0,31}$')
           - admin_user != 'root'
-        fail_msg: "Needs Ubuntu or Debian, and a lower-case user name other than root."
+          - admin_password | length >= 12
+        fail_msg: "Needs Ubuntu or Debian, a lower-case user name other than root, and a password of 12+ characters."
+        quiet: true
+      tags: [always]
+
+    - name: Look the user name up
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ admin_user }}"
+        fail_key: false
+      tags: [always]
+
+    # getent_passwd[name] is [password, uid, gid, comment, home, shell], or None for a new name.
+    - name: Refuse to take over a system account such as www-data
+      ansible.builtin.assert:
+        that: ansible_facts.getent_passwd[admin_user] is none or ansible_facts.getent_passwd[admin_user][1] | int >= 1000
+        fail_msg: "{{ admin_user }} is a system account. Pick another name."
+        quiet: true
+      tags: [always]
 
   tasks:
     - name: Update the system
@@ -46,7 +63,7 @@
 
     - name: Install the basic tools
       ansible.builtin.apt:
-        name: [ca-certificates, curl, git, ufw, fail2ban, python3-systemd]
+        name: [sudo, ca-certificates, curl, git, ufw, fail2ban, python3-systemd]
       tags: [base]
 
     # Docker's own apt repository (docs.docker.com/engine/install), not the older docker.io package.
@@ -77,16 +94,17 @@
         enabled: true
       tags: [docker]
 
+    # The hash gets a new salt each run, so this task always reports a change.
     - name: Create the admin user in the sudo and docker groups
       ansible.builtin.user:
         name: "{{ admin_user }}"
-        password: "{{ admin_password }}"
+        password: "{{ admin_password | password_hash('sha512') }}"
         groups: [sudo, docker]
         append: true
         shell: /bin/bash
       tags: [user]
 
-    # A key that logs in as root also logs in as the admin user, so later runs of this playbook can connect.
+    # A key that logs in as root also logs in as the admin user: the login check below and later runs use it.
     - name: Look for root's SSH keys
       ansible.builtin.stat:
         path: /root/.ssh/authorized_keys
@@ -115,31 +133,55 @@
             group: "{{ admin_user }}"
             mode: "0600"
 
-    - name: Check the admin user can still log in once root can't
-      ansible.builtin.stat:
-        path: "/home/{{ admin_user }}/.ssh/authorized_keys"
-      register: admin_keys
+    # A new SSH login as the admin user, then sudo with the typed password. If either fails, the play stops here
+    # and root can still log in.
+    - name: Log in again as the admin user and use sudo, before root login goes off
+      ansible.builtin.command: whoami
+      vars:
+        ansible_user: "{{ admin_user }}"
+        ansible_become_password: "{{ admin_password }}"
+      register: admin_login
+      changed_when: false
+      failed_when: admin_login.stdout != 'root'
       tags: [ssh]
 
-    - name: Refuse to lock out the admin user
-      ansible.builtin.assert:
-        that: ssh_password_login or (admin_keys.stat.exists and admin_keys.stat.size > 0)
-        fail_msg: "ssh_password_login=false needs an SSH key in /home/{{ admin_user }}/.ssh/authorized_keys first."
-      tags: [ssh]
-
-    # sshd keeps the first value it reads, and the sshd_config.d files are read first in name order, so 00- wins
-    # over 50-cloud-init.conf and the main file.
     - name: Turn off root login over SSH
-      ansible.builtin.copy:
-        dest: /etc/ssh/sshd_config.d/00-server-setup.conf
-        content: |
-          PermitRootLogin no
-          PasswordAuthentication {{ 'yes' if ssh_password_login else 'no' }}
-          KbdInteractiveAuthentication no
-        mode: "0644"
-        validate: /usr/sbin/sshd -t -f %s
-      notify: Reload SSH
       tags: [ssh]
+      block:
+        # sshd keeps the first value it reads, and the sshd_config.d files come first in name order, so 00- wins
+        # over 50-cloud-init.conf and the main file.
+        - name: Write the SSH settings
+          ansible.builtin.copy:
+            dest: /etc/ssh/sshd_config.d/00-server-setup.conf
+            content: |
+              PermitRootLogin no
+              PasswordAuthentication {{ 'yes' if ssh_password_login | bool else 'no' }}
+              KbdInteractiveAuthentication no
+            mode: "0644"
+          notify: Reload SSH
+
+        - name: Read the settings sshd will use for root and for the admin user
+          ansible.builtin.command: "/usr/sbin/sshd -T -C user={{ item }},host=check,addr=203.0.113.1"
+          loop: [root, "{{ admin_user }}"]
+          register: sshd_settings
+          changed_when: false
+
+        - name: Check them
+          ansible.builtin.assert:
+            that:
+              - "'permitrootlogin no' in sshd_settings.results[0].stdout_lines"
+              - "('passwordauthentication ' ~ ('yes' if ssh_password_login | bool else 'no')) in sshd_settings.results[1].stdout_lines"
+            quiet: true
+
+      rescue:
+        - name: Take the SSH settings back out
+          ansible.builtin.file:
+            path: /etc/ssh/sshd_config.d/00-server-setup.conf
+            state: absent
+
+        - name: Stop
+          ansible.builtin.fail:
+            msg: "sshd would not use these settings (an invalid config, or a rule elsewhere wins). The settings file was taken back out: fix that and run again."
 
     - name: Allow SSH, HTTP and HTTPS through the firewall
       community.general.ufw:
